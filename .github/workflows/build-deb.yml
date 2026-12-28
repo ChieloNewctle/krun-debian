@@ -24,6 +24,10 @@ jobs:
           mkdir -p dist
           cd dist
           ../deb.sh
+      - name: Check installed krun
+        run: |
+          dpkg -i dist/krun-chielo_*.deb
+          LD_BIND_NOW=1 /opt/krun-chielo/bin/krun --version | grep -F +LIBKRUN
       - uses: actions/upload-artifact@v7
         with:
           name: krun-chielo
@@ -34,13 +38,10 @@ jobs:
         env:
           FURY_TOKEN: ${{ secrets.FURY_TOKEN }}
         run: |
-          set -euo pipefail
-          deb=$(ls dist/krun-chielo_*.deb)
-          if [[ -z "${FURY_TOKEN:-}" ]]; then
-            echo "FURY_TOKEN not set, skip push"
-            exit 0
-          fi
-          curl -F "package=@${deb}" "https://${FURY_TOKEN}@push.fury.io/chielo/"
+          set -eu
+          : "${FURY_TOKEN:?FURY_TOKEN not set}"
+          set -- dist/krun-chielo_*.deb
+          curl --fail-with-body -sS -F "package=@$1" "https://${FURY_TOKEN}@push.fury.io/chielo/"
 
   renovate:
     if: github.actor == 'renovate[bot]' && github.event_name == 'pull_request'
