@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PKG_NAME="${PKG_NAME:-krun-chielo}"
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-2.0.0}"
 
 # renovate: datasource=github-tags depName=libkrun/libkrun
 KRUN_VER=v2.0.0
