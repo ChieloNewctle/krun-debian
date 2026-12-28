@@ -5,13 +5,15 @@ PKG_NAME="${PKG_NAME:-krun-chielo}"
 VERSION="${VERSION:-1.0.0}"
 
 # renovate: datasource=github-tags depName=libkrun/libkrun
-KRUN_VER=v1.19.8
+KRUN_VER=v2.0.0
 # renovate: datasource=github-tags depName=libkrun/libkrunfw
-FW_VER=v6.1.0
+FW_VER=v6.1.1
 # renovate: datasource=github-tags depName=containers/crun
 CRUN_VER=1.32
 
 PREFIX="${PREFIX:-/opt/$PKG_NAME}"
+CRUN_NAME="${CRUN_NAME:-crun-chielo}"
+ROOT="$(cd "$(dirname "$0")" && pwd)"
 
 VERSION_CODENAME=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release)
 test -n "$VERSION_CODENAME"
@@ -19,104 +21,109 @@ PKG_VER="${VERSION}+${VERSION_CODENAME}+libkrun${KRUN_VER#v}+crun${CRUN_VER}+fw$
 
 ARCH="$(dpkg --print-architecture)"
 
-DEBROOT="/tmp/debroot-${PKG_NAME}-${PKG_VER}-${ARCH}"
-
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+DEBROOT="$WORK/debian/$PKG_NAME"
+DEST="$DEBROOT$PREFIX"
 JOBS="$(nproc)"
 
-KRUN_LIBFW_SO_NAME=libkrunfw.so.$(cut -d. -f1 <<<"${FW_VER#v}")
-CRUN_LIBKRUN_SO_NAME=libkrun.so.$(cut -d. -f1 <<<"${KRUN_VER#v}")
-
-apt install --no-install-recommends -y \
-  curl git build-essential pkgconf autoconf automake libtool python3 \
-  libbz2-dev libclang-dev libjson-c-dev libcap-dev libseccomp-dev libsystemd-dev \
-  patchelf
-
-clone() {
-  git clone --depth=1 --shallow-submodules --recurse-submodules --branch="$2" "$1"
-}
-
-clone https://github.com/libkrun/libkrun.git "$KRUN_VER"
-clone https://github.com/containers/crun.git "$CRUN_VER"
-
-read -r KERNEL_VER KERNEL_REMOTE <<<"$(
-  curl -fsSL "https://raw.githubusercontent.com/libkrun/libkrunfw/${FW_VER}/Makefile" |
-    sed -n '/^KERNEL_VERSION *=/p;/^KERNEL_REMOTE *=/p' |
-    make -f - -s --eval 'print:;@echo $(KERNEL_VERSION) $(KERNEL_REMOTE)' print
-)"
-test -n "$KERNEL_VER" && test -n "$KERNEL_REMOTE"
-
 case "$ARCH" in
-amd64) FW_ARCH=x86_64 ;;
-arm64) FW_ARCH=aarch64 ;;
-riscv64) FW_ARCH=riscv64 ;;
+amd64) FW_ARCH=x86_64; MUSL_ARCH=x86_64 ;;
+arm64) FW_ARCH=aarch64; MUSL_ARCH=aarch64 ;;
+riscv64) FW_ARCH=riscv64; MUSL_ARCH=riscv64gc ;;
 *)
   echo "unsupported arch: $ARCH" >&2
   exit 1
   ;;
 esac
 
-curl -fsSL -o "libkrunfw-${FW_ARCH}.tgz" \
-  "https://github.com/libkrun/libkrunfw/releases/download/${FW_VER}/libkrunfw-${FW_ARCH}.tgz"
-mkdir -p libkrunfw
-tar -xzf "libkrunfw-${FW_ARCH}.tgz" -C libkrunfw
-FW_LIB="$(find libkrunfw -name "$KRUN_LIBFW_SO_NAME" | head -n1)"
-test -n "$FW_LIB"
+apt-get install --no-install-recommends -y \
+  curl build-essential pkgconf python3 patch \
+  libbz2-dev libclang-dev libjson-c-dev libcap-dev libseccomp-dev libsystemd-dev \
+  patchelf
+# ffier formats the generated libkrun client while building krun-init.
+rustup component add rustfmt
+rustup target add "$MUSL_ARCH-unknown-linux-musl"
 
+download() {
+  curl --retry 3 -fsSL "$1" -o "$2"
+}
+
+# Use the crun release tarball with its generated configure and bundled libocispec.
+download "https://github.com/containers/crun/releases/download/$CRUN_VER/crun-$CRUN_VER.tar.gz" "$WORK/crun.tgz"
+download "https://github.com/libkrun/libkrun/archive/refs/tags/$KRUN_VER.tar.gz" "$WORK/libkrun.tgz"
+download "https://raw.githubusercontent.com/libkrun/libkrunfw/$FW_VER/Makefile" "$WORK/fw.mk"
+download "https://github.com/libkrun/libkrunfw/releases/download/$FW_VER/libkrunfw-$FW_ARCH.tgz" "$WORK/fw.tgz"
+
+mkdir "$WORK"/{crun,libkrun,libkrunfw}
+tar -xzf "$WORK/crun.tgz" -C "$WORK/crun" --strip-components=1
+tar -xzf "$WORK/libkrun.tgz" -C "$WORK/libkrun" --strip-components=1
+tar -xzf "$WORK/fw.tgz" -C "$WORK/libkrunfw"
+patch -d "$WORK/crun" -p1 --fuzz=0 --forward < "$ROOT/patches/crun-libkrun-2.patch"
+
+read -r KERNEL_VER KERNEL_TAG <<<"$(
+  sed -n '/^FULL_VERSION *=/p;/^KERNEL_VERSION *=/p;/^KERNEL_TAG *=/p' "$WORK/fw.mk" |
+    make -f - -s --eval 'print:;@echo $(KERNEL_VERSION) $(KERNEL_TAG)' print
+)"
+if [[ -z "$KERNEL_VER" || -z "$KERNEL_TAG" ]]; then
+  echo "Missing kernel version or tag in libkrunfw $FW_VER Makefile" >&2
+  exit 1
+fi
+KERNEL_REMOTE="https://github.com/libkrun/linux/archive/refs/tags/$KERNEL_TAG.tar.gz"
+
+make -C "$WORK/libkrun" -j"$JOBS" NET=1
+RELEASE="$WORK/libkrun/target/release"
 (
-  cd libkrun
+  cd "$WORK/crun"
+  ./configure --with-libkrun \
+    CPPFLAGS="-I$WORK/libkrun/include" \
+    LIBS="-L$RELEASE -lkrun -lkrun_init"
   make -j"$JOBS"
 )
-KRUN_LIB="$(find libkrun/target/release -maxdepth 1 -name "$CRUN_LIBKRUN_SO_NAME"'.*' ! -type l | head -n1)"
-test -n "$KRUN_LIB"
 
-(
-  cd crun
-  ./autogen.sh
-  ./configure \
-    --with-libkrun \
-    CFLAGS="-I$PWD/../libkrun/include"
-  make -j"$JOBS"
-)
-test -x crun/crun
+mkdir -p "$DEST/bin" "$DEST/lib" "$DEBROOT/DEBIAN"
+install -s -m755 "$WORK/crun/crun" "$DEST/bin/crun"
+ln -s crun "$DEST/bin/krun"
 
-mkdir -p "$DEBROOT$PREFIX/bin" "$DEBROOT$PREFIX/lib" "$DEBROOT/DEBIAN"
+# Install each shared object once, using its actual SONAME.
+install_library() {
+  local soname
+  soname="$(patchelf --print-soname "$1")" || return 1
+  install -m644 "$1" "$DEST/lib/$soname" || return 1
+  echo "$soname"
+}
+CRUN_LIBKRUN_SO_NAME="$(install_library "$RELEASE/libkrun.so")"
+INIT_SO_NAME="$(install_library "$RELEASE/libkrun_init.so")"
+FW_LIB="$(find "$WORK/libkrunfw" -name 'libkrunfw.so.*' -type f -print -quit)"
+KRUN_LIBFW_SO_NAME="$(install_library "$FW_LIB")"
+strip --strip-unneeded "$DEST/lib/$CRUN_LIBKRUN_SO_NAME" "$DEST/lib/$INIT_SO_NAME"
 
-install -m755 crun/crun "$DEBROOT$PREFIX/bin/krun"
-cp -L "$KRUN_LIB" "$DEBROOT$PREFIX/lib/$CRUN_LIBKRUN_SO_NAME"
-cp -L "$FW_LIB" "$DEBROOT$PREFIX/lib/$KRUN_LIBFW_SO_NAME"
-chmod 755 "$DEBROOT$PREFIX/lib/$CRUN_LIBKRUN_SO_NAME" "$DEBROOT$PREFIX/lib/$KRUN_LIBFW_SO_NAME"
+# crun re-executes itself from a memfd, so its search path must be absolute.
+patchelf --set-rpath "$PREFIX/lib" "$DEST/bin/crun"
+patchelf --set-rpath '$ORIGIN' "$DEST/lib/$CRUN_LIBKRUN_SO_NAME"
 
-patchelf --set-rpath "$PREFIX/lib" "$DEBROOT$PREFIX/bin/krun"
-patchelf --set-rpath "$PREFIX/lib" "$DEBROOT$PREFIX/lib/$CRUN_LIBKRUN_SO_NAME"
+# Exercise both dynamically loaded interfaces even on builders without KVM.
+cc -I"$WORK/libkrun/include" "$ROOT/tests/guest.c" -o "$WORK/guest" \
+  -Wl,-rpath,"$DEST/lib" "$DEST/lib/$CRUN_LIBKRUN_SO_NAME" "$DEST/lib/$INIT_SO_NAME"
+"$WORK/guest"
 
 mkdir -p "$DEBROOT/etc/containers/containers.conf.d"
 cat >"$DEBROOT/etc/containers/containers.conf.d/47-$PKG_NAME.conf" <<EOF
 [engine.runtimes]
+$CRUN_NAME = ["$PREFIX/bin/crun"]
 $PKG_NAME = ["$PREFIX/bin/krun"]
 EOF
 
-depends_from_ldd() {
-  ldd "$1" | awk '
-    / => / {
-      lib=$1
-      if (lib ~ /^libsystemd\.so/)  print "libsystemd0"
-      else if (lib ~ /^libseccomp\.so/) print "libseccomp2"
-      else if (lib ~ /^libcap\.so/)     print "libcap2"
-      else if (lib ~ /^libjson-c\.so/)  print "libjson-c5"
-      else if (lib ~ /^libbz2\.so/)     print "libbz2-1.0"
-      else if (lib ~ /^libgcc_s\.so/)   print "libgcc-s1"
-      else if (lib ~ /^libc\.so/)       print "libc6"
-    }
-  '
-}
-mapfile -t deps < <({
-  depends_from_ldd "$DEBROOT$PREFIX/bin/krun"
-  depends_from_ldd "$DEBROOT$PREFIX/lib/$CRUN_LIBKRUN_SO_NAME"
-} | sort -u)
-IFS=', '
-DEP_LINE="${deps[*]}"
-unset IFS
-[ -n "$DEP_LINE" ] || DEP_LINE="libc6"
+# Resolve Debian dependencies while excluding our private shared libraries.
+touch "$WORK/debian/control"
+for lib in "$CRUN_LIBKRUN_SO_NAME" "$INIT_SO_NAME"; do
+  echo "${lib%.so.*} ${lib##*.} $PKG_NAME"
+done >"$WORK/debian/shlibs.local"
+deps="$(
+  cd "$WORK"
+  dpkg-shlibdeps -O -l"$DEST/lib" -x"$PKG_NAME" "$DEST/bin/crun" "$DEST"/lib/*
+)"
+DEP_LINE="${deps#shlibs:Depends=}"
 
 cat >"$DEBROOT/DEBIAN/control" <<EOF
 Package: $PKG_NAME
@@ -126,13 +133,8 @@ Priority: optional
 Architecture: $ARCH
 Maintainer: Chielo <mail@chielo.org>
 Depends: $DEP_LINE
-Description: Standalone krun runtime at $PREFIX
+Description: crun and krun OCI runtimes at $PREFIX
 EOF
-
-readelf -d "$DEBROOT$PREFIX/bin/krun" | grep -E 'RPATH|RUNPATH' || true
-readelf -d "$DEBROOT$PREFIX/lib/$CRUN_LIBKRUN_SO_NAME" | grep -E 'RPATH|RUNPATH' || true
-ldd "$DEBROOT$PREFIX/bin/krun"
-ldd "$DEBROOT$PREFIX/lib/$CRUN_LIBKRUN_SO_NAME"
 
 docdir="$DEBROOT/usr/share/doc/$PKG_NAME"
 install -d -m0755 "$docdir"
@@ -141,10 +143,10 @@ Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: $PKG_NAME
 Source: https://github.com/ChieloNewctle/krun-debian
 Comment:
- This package redistributes unmodified upstream binaries.
+ crun includes the libkrun 2 handler patch from the packaging repository.
  Corresponding source:
    packaging: https://github.com/ChieloNewctle/krun-debian
-   crun ${CRUN_VER}: https://github.com/containers/crun/archive/refs/tags/${CRUN_VER}.tar.gz
+   crun ${CRUN_VER}: https://github.com/containers/crun/releases/download/${CRUN_VER}/crun-${CRUN_VER}.tar.gz
    libkrun ${KRUN_VER}: https://github.com/libkrun/libkrun/archive/refs/tags/${KRUN_VER}.tar.gz
    libkrunfw ${FW_VER}: https://github.com/libkrun/libkrunfw/archive/refs/tags/${FW_VER}.tar.gz
    guest kernel ${KERNEL_VER}: ${KERNEL_REMOTE}
@@ -153,12 +155,12 @@ Files: *
 Copyright: 2026 Chielo <mail@chielo.org>
 License: MIT
 
-Files: ${PREFIX#/}/bin/krun
+Files: ${PREFIX#/}/bin/*
 Copyright: crun contributors
 License: GPL-2.0-or-later
 Comment: Built from containers/crun ${CRUN_VER}.
 
-Files: ${PREFIX#/}/lib/${CRUN_LIBKRUN_SO_NAME}
+Files: ${PREFIX#/}/lib/${CRUN_LIBKRUN_SO_NAME} ${PREFIX#/}/lib/${INIT_SO_NAME}
 Copyright: libkrun contributors
 License: Apache-2.0
 Comment: Built from libkrun/libkrun ${KRUN_VER}.
