@@ -77,7 +77,7 @@ RELEASE="$WORK/libkrun/target/release"
   cd "$WORK/crun"
   ./configure --with-libkrun \
     CPPFLAGS="-I$WORK/libkrun/include" \
-    LIBS="-L$RELEASE -lkrun -lkrun_init"
+    LIBS="-L$RELEASE -lkrun -lkrun_init -pthread"
   make -j"$JOBS"
 )
 

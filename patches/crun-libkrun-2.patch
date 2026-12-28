@@ -1,12 +1,14 @@
 --- a/src/libcrun/handlers/krun.c
 +++ b/src/libcrun/handlers/krun.c
-@@ -30,26 +30,17 @@
+@@ -30,26 +30,19 @@
  #include <sys/param.h>
  #include <sys/types.h>
  #include <sys/sysmacros.h>
  #include <fcntl.h>
 +#include <limits.h>
  #include <sched.h>
++#include <signal.h>
++#include <pthread.h>
  #include <ocispec/runtime_spec_schema_config_schema.h>
 
 -#ifdef HAVE_DLOPEN
@@ -29,7 +31,7 @@
  #define LIBKRUN_MAX_VCPUS 16
 
  /* If the user doesn't configure the RAM amount, fallback to this value. */
-@@ -57,18 +48,8 @@
+@@ -57,18 +50,8 @@
 
  /* The minimum amount of RAM for a viable microVM is 128 MB. */
  #define LIBKRUN_MINIMUM_RAM_MIB 128
@@ -48,7 +50,7 @@
   * read and parse it, using the information obtained from it to configure
   * libkrun as required.
   */
-@@ -78,98 +59,56 @@
+@@ -78,98 +61,208 @@
   * itself before the container process exists, refuse anything bigger.
   */
  #define KRUN_VM_FILE_MAX_SIZE (64 * 1024)
@@ -91,23 +93,96 @@
  {
 -  int32_t (*krun_create_ctx) ();
 -  int32_t ctx_id;
--
++  return fwrite (s.data, 1, s.len, stream) == s.len;
++}
+
 -  krun_create_ctx = dlsym (handle, "krun_create_ctx");
 -  if (krun_create_ctx == NULL)
 -    return crun_make_error (err, 0, "could not find symbol in the krun library");
--
++static void
++check_krun (KrunError err, const char *operation)
++{
++  if (err)
++    {
++      KrunPushStrVtable vtable = KRUN_VTABLE (KrunPushStrVtable, .push = write_error);
++      KrunVtableHandle writer = KRUN_TEMP_OBJ (KRUN_PUSH_STR_TYPE_TAG, &vtable, stderr);
++      krun_error_message (err, &writer);
++      fputc ('\n', stderr);
++      krun_error_destroy (err);
++      error (EXIT_FAILURE, 0, "libkrun: %s", operation);
++    }
++}
+
 -  ctx_id = krun_create_ctx ();
 -  if (UNLIKELY (ctx_id < 0))
 -    return crun_make_error (err, -ctx_id, "could not create krun context");
--
++static void
++check_init (KrunInitError err, const char *operation)
++{
++  if (err)
++    {
++      KrunInitPushStrVtable vtable = KRUN_VTABLE (KrunInitPushStrVtable, .push = write_error);
++      KrunVtableHandle writer = KRUN_TEMP_OBJ (KRUN_INIT_PUSH_STR_TYPE_TAG, &vtable, stderr);
++      krun_init_error_message (err, &writer);
++      fputc ('\n', stderr);
++      krun_init_error_destroy (err);
++      error (EXIT_FAILURE, 0, "krun-init: %s", operation);
++    }
++}
+
 -  return ctx_id;
-+  return fwrite (s.data, 1, s.len, stream) == s.len;
++/* Both the VMM and crun exec run in the container's mount namespace.
++ * Keep the host end of the vsock channel off the image and shared volumes. */
++#define CONTROL_DIR "/dev/.krun"
++#define CONTROL_SOCKET KRUN_PATH (CONTROL_DIR "/control.sock")
++#define CONTROL_TIMEOUT_MS 5000
++
++static int
++libkrun_add_control_mount (runtime_spec_schema_config_schema *def, libcrun_error_t *err)
++{
++  runtime_spec_schema_defs_mount *m;
++  uid_t uid = def->process && def->process->user ? def->process->user->uid : 0;
++  size_t i;
++
++  for (i = 0; def->linux && i < def->linux->namespaces_len; i++)
++    if (strcmp (def->linux->namespaces[i]->type, "mount") == 0 && is_empty_string (def->linux->namespaces[i]->path))
++      break;
++  if (! def->linux || i == def->linux->namespaces_len)
++    return crun_make_error (err, 0, "krun control requires a private mount namespace");
++
++  m = xmalloc0 (sizeof (*m));
++  m->source = xstrdup ("tmpfs");
++  m->type = xstrdup ("tmpfs");
++  m->destination = xstrdup (CONTROL_DIR);
++  m->options = xmalloc0 (6 * sizeof (*m->options));
++  m->options[m->options_len++] = xstrdup ("nosuid");
++  m->options[m->options_len++] = xstrdup ("nodev");
++  m->options[m->options_len++] = xstrdup ("noexec");
++  m->options[m->options_len++] = xstrdup ("mode=0711");
++  xasprintf (&m->options[m->options_len++], "uid=%u", uid);
++  def->mounts = xrealloc (def->mounts, (def->mounts_len + 2) * sizeof (*def->mounts));
++  def->mounts[def->mounts_len++] = m;
++  def->mounts[def->mounts_len] = NULL;
++  return 0;
++}
++
++/* The child runs one VMM or one exec session until process exit. Only the
++ * nonblocking byte write runs in signal context, never a controller call. */
++static volatile sig_atomic_t signal_writer;
++
++static void
++queue_signal (int signo)
++{
++  int saved_errno = errno;
++  unsigned char byte = signo;
++  ssize_t n = write (signal_writer, &byte, 1);
++  (void) n;
++  errno = saved_errno;
  }
 
--static int
+ static int
 -libkrun_configure_kernel (uint32_t ctx_id, void *handle, json_object *config_tree, libcrun_error_t *err)
-+static void
-+check_krun (KrunError err, const char *operation)
++signal_pipe (bool exec_session)
  {
 -  int32_t (*krun_set_kernel) (uint32_t ctx_id, const char *kernel_path,
 -                              uint32_t kernel_format, const char *initrd_path, const char *kernel_cmdline);
@@ -118,16 +193,41 @@
 -  const char *initrd_path = NULL;
 -  const char *kernel_cmdline = NULL;
 -  int ret;
--
++  /* Leave SIGRTMIN to libkrun's vCPU threads. systemd uses SIGRTMIN+3 to stop. */
++  const int signals[] = { SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGALRM, SIGPWR, SIGRTMIN + 3, SIGWINCH };
++  struct sigaction action = { .sa_handler = queue_signal, .sa_flags = SA_RESTART };
++  int fds[2];
++  size_t i;
+
 -  /* kernel_path and kernel_format must be present */
 -  kernel_path = json_object_object_get (config_tree, "kernel_path");
 -  if (kernel_path == NULL || ! json_object_is_type (kernel_path, json_type_string))
 -    return 0;
--
++  if (pipe2 (fds, O_CLOEXEC) < 0 || fcntl (fds[1], F_SETFL, O_NONBLOCK) < 0)
++    error (EXIT_FAILURE, errno, "create signal pipe");
++  signal_writer = fds[1];
++  sigfillset (&action.sa_mask);
++  for (i = 0; i < sizeof (signals) / sizeof (signals[0]); i++)
++    {
++      /* The VMM handles console resize itself. */
++      if (signals[i] == SIGWINCH && ! exec_session)
++        continue;
++      if (sigaction (signals[i], &action, NULL) < 0)
++        error (EXIT_FAILURE, errno, "install signal handler");
++    }
++  return fds[0];
++}
+
 -  kernel_format = json_object_object_get (config_tree, "kernel_format");
 -  if (kernel_format == NULL || ! json_object_is_type (kernel_format, json_type_int))
 -    return 0;
--
++static void *
++forward_signals (void *arg)
++{
++  int fd = (intptr_t) arg;
++  KrunInitController controller = NULL;
++  unsigned char signo;
+
 -  /* initrd and kernel_cmdline are optional */
 -  val_initrd_path = json_object_object_get (config_tree, "initrd_path");
 -  if (val_initrd_path != NULL && json_object_is_type (val_initrd_path, json_type_string))
@@ -145,38 +245,84 @@
 -                         json_object_get_string (kernel_path),
 -                         (uint32_t) json_object_get_int64 (kernel_format),
 -                         initrd_path, kernel_cmdline);
--
--  if (UNLIKELY (ret < 0))
--    return crun_make_error (err, -ret, "could not configure a krun external kernel");
-+  if (err)
++  while (TEMP_FAILURE_RETRY (read (fd, &signo, 1)) == 1)
 +    {
-+      KrunPushStrVtable vtable = KRUN_VTABLE (KrunPushStrVtable, .push = write_error);
-+      KrunVtableHandle writer = KRUN_TEMP_OBJ (KRUN_PUSH_STR_TYPE_TAG, &vtable, stderr);
-+      krun_error_message (err, &writer);
-+      fputc ('\n', stderr);
-+      krun_error_destroy (err);
-+      error (EXIT_FAILURE, 0, "libkrun: %s", operation);
++      KrunInitError err = NULL;
++      if (! controller)
++        controller = krun_init_controller_open (CONTROL_SOCKET, CONTROL_TIMEOUT_MS, &err);
++      if (! err)
++        krun_init_controller_signal_entrypoint (controller, signo, &err);
++      if (err)
++        {
++          libcrun_warning ("cannot forward signal %d to krun guest", signo);
++          krun_init_error_destroy (err);
++        }
 +    }
++  return NULL;
 +}
 
--  return 0;
-+static void
-+check_init (KrunInitError err, const char *operation)
+-  if (UNLIKELY (ret < 0))
+-    return crun_make_error (err, -ret, "could not configure a krun external kernel");
++/* crun has already joined the container, applied the exec user's credentials,
++ * set cwd and merged the requested environment with the container's. */
++static int
++libkrun_exec_process (void *cookie arg_unused, libcrun_container_t *container arg_unused,
++                      const char *pathname, char *const argv[])
 +{
-+  if (err)
++  KrunInitError err = NULL;
++  KrunInitController controller;
++  KrunInitExecRequest request;
++  KrunInitProcess process;
++  char *cwd;
++  int signals = signal_pipe (true);
++  int count;
++  int32_t status;
++  int i;
+
+-  return 0;
++  cwd = getcwd (NULL, 0);
++  if (cwd == NULL)
++    error (EXIT_FAILURE, errno, "read exec working directory");
++  count = getgroups (0, NULL);
++  if (count < 0)
++    error (EXIT_FAILURE, errno, "read exec groups");
++  controller = krun_init_controller_open (CONTROL_SOCKET, CONTROL_TIMEOUT_MS, &err);
++  check_init (err, "connect to guest");
++  request = krun_init_exec_request_new (KRUN_PATH (pathname));
++  for (i = 0; argv[i]; i++)
++    krun_init_exec_request_arg (request, KRUN_STR (argv[i]));
++  for (i = 0; environ && environ[i]; i++)
++    krun_init_exec_request_env_var (request, KRUN_STR (environ[i]));
++  krun_init_exec_request_workdir (request, KRUN_PATH (cwd));
++  free (cwd);
++  krun_init_exec_request_uid (request, getuid ());
++  krun_init_exec_request_gid (request, getgid ());
++  krun_init_exec_request_umask (request, umask (0077));
++  if (count)
 +    {
-+      KrunInitPushStrVtable vtable = KRUN_VTABLE (KrunInitPushStrVtable, .push = write_error);
-+      KrunVtableHandle writer = KRUN_TEMP_OBJ (KRUN_INIT_PUSH_STR_TYPE_TAG, &vtable, stderr);
-+      krun_init_error_message (err, &writer);
-+      fputc ('\n', stderr);
-+      krun_init_error_destroy (err);
-+      error (EXIT_FAILURE, 0, "krun-init: %s", operation);
++      gid_t *groups = xmalloc (sizeof (*groups) * count);
++      if (getgroups (count, groups) < 0)
++        error (EXIT_FAILURE, errno, "read exec groups");
++      for (i = 0; i < count; i++)
++        krun_init_exec_request_additional_gid (request, groups[i]);
++      free (groups);
 +    }
++  if (isatty (STDIN_FILENO))
++    process = krun_init_controller_exec_tty (controller, request, STDIN_FILENO, &err);
++  else
++    process = krun_init_controller_exec_pipes (controller, request, STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO, &err);
++  check_init (err, "start guest process");
++  krun_init_exec_request_destroy (request);
++  krun_init_controller_destroy (controller);
++  krun_init_process_wait (process, signals, &status, &err);
++  krun_init_process_destroy (process);
++  check_init (err, "wait for guest process");
++  _exit (status);
  }
 
  static int
  libkrun_read_vm_config (struct krun_config *kconf, int rootfsfd, const char *rootfs, libcrun_error_t *err)
-@@ -212,13 +151,12 @@
+@@ -212,13 +305,12 @@
    ret = read_all_fd_with_max_size (fd, KRUN_VM_FILE, &config, NULL, KRUN_VM_FILE_MAX_SIZE, err);
    if (UNLIKELY (ret < 0))
      return ret;
@@ -191,7 +337,7 @@
  }
 
  /*
-@@ -232,38 +170,32 @@
+@@ -232,38 +324,32 @@
   */
  static int
  libkrun_parse_resource_configuration (json_object *config_tree, libcrun_container_t *container, const char *annotation, const char *key, bool use_config_file)
@@ -245,7 +391,7 @@
 
  static int
  libkrun_parse_string_configuration (json_object *config_tree, libcrun_container_t *container,
-@@ -313,18 +245,15 @@
+@@ -313,18 +399,15 @@
 
    mac[0] = (mac[0] & 0xfe) | 0x02;
  }
@@ -269,7 +415,7 @@
 
    /* We let the OCI set the number of vCPUs for the VM, since cgroups CPU restrictions still apply. */
    cpus = libkrun_parse_resource_configuration (kconf->config_tree, container, "krun.cpus", "cpus", true);
-@@ -338,430 +267,169 @@
+@@ -338,430 +421,178 @@
      }
 
    /* We let the OCI set the amount of RAM for the VM, since cgroups memory restrictions still apply. */
@@ -320,7 +466,8 @@
 -      ret = krun_set_nested_virt (ctx_id, true);
 -      if (UNLIKELY (ret < 0))
 -        return crun_make_error (err, -ret, "could not enable nested virtualization");
--    }
++      krun_vmm_builder_nested_virt (builder, true);
+     }
 -
 -  if (kconf->tap_name != NULL)
 -    {
@@ -368,8 +515,7 @@
 -          if (UNLIKELY (ret < 0))
 -            return crun_make_error (err, -ret, "gpu with render server requested but could not configure its file descriptor");
 -        }
-+      krun_vmm_builder_nested_virt (builder, true);
-     }
+-    }
 -
 -  if (kconf->config_tree != NULL)
 -    {
@@ -401,23 +547,23 @@
 -
 -  close_handles[0] = NULL;
 -  close_handles[1] = NULL;
+-
+-  // Check if the user provided the krun variant through OCI annotations.
+-  flavor = find_annotation (container, "krun.variant");
+-  if (flavor != NULL)
+-    {
+-      sev_indicated |= strcmp (flavor, KRUN_FLAVOR_SEV) == 0;
+-      awsnitro_indicated |= strcmp (flavor, KRUN_FLAVOR_AWS_NITRO) == 0;
+-    }
 +  KrunError err = NULL;
 +  KrunNetDevice net;
 +  uint8_t mac[] = { 0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee };
 +  /* Virtio-net offloads from libkrun's chroot_vm example. */
 +  const uint32_t features = (1 << 0) | (1 << 1) | (1 << 7) | (1 << 10) | (1 << 11) | (1 << 14);
 
--  // Check if the user provided the krun variant through OCI annotations.
--  flavor = find_annotation (container, "krun.variant");
--  if (flavor != NULL)
+-  if (sev_indicated)
 +  if (kconf->tap_name)
      {
--      sev_indicated |= strcmp (flavor, KRUN_FLAVOR_SEV) == 0;
--      awsnitro_indicated |= strcmp (flavor, KRUN_FLAVOR_AWS_NITRO) == 0;
--    }
--
--  if (sev_indicated)
--    {
 -      if (kconf->handle_sev == NULL)
 -        error (EXIT_FAILURE, 0, "the container requires libkrun-sev but it's not available");
 -
@@ -445,17 +591,13 @@
 +  else if (kconf->use_passt)
 +    net = krun_net_device_new_unixstream_fd (KRUN_STR ("net0"), kconf->passt_fds[FD_PAIR_PARENT], mac, features, 0, &err);
    else
-     {
+-    {
 -      if (kconf->handle == NULL)
 -        error (EXIT_FAILURE, 0, "the container requires libkrun but it's not available");
 -
 -      close_handles[0] = kconf->handle_sev;
 -      close_handles[1] = kconf->handle_awsnitro;
-+      KrunVsockDevice vsock = krun_vsock_device_new (3, KRUN_TSI_FLAGS_HIJACK_INET, &err);
-+      check_krun (err, "create TSI socket device");
-+      krun_device_manager_add (devices, vsock);
-+      return;
-+    }
++    return;
 +  check_krun (err, "create network device");
 +  krun_device_manager_add (devices, net);
 +}
@@ -502,7 +644,9 @@
 
 -static int
 -libkrun_exec (void *cookie, libcrun_container_t *container, const char *pathname, char *const argv[])
--{
++static void
++libkrun_add_root (KrunDeviceManager devices, KrunPayload payload, struct krun_config *kconf)
+ {
 -  runtime_spec_schema_config_schema *def = container->container_def;
 -  int32_t (*krun_set_log_level) (uint32_t level);
 -  int (*krun_start_enter) (uint32_t ctx_id);
@@ -632,8 +776,38 @@
 -    error (EXIT_FAILURE, -ret, "could not start krun");
 -
 -  return ret;
--}
--
++  KrunError err = NULL;
++  KrunInitError init_err = NULL;
++  KrunInitBuilder init;
++  KrunInitConfig config;
++  KrunFsOverlay overlay = krun_fs_overlay_new ();
++  KrunFsDevice root;
++  uint32_t flags = (kconf->tap_name || kconf->use_passt) ? 0 : KRUN_TSI_FLAGS_HIJACK_INET;
++  KrunVsockDevice vsock = krun_vsock_device_new (3, flags, &err);
++  json_object *tag = json_object_object_get (kconf->config_tree, "virtiofs_tag");
++  json_object *size = json_object_object_get (kconf->config_tree, "virtiofs_shm_size");
++  const char *name = json_object_is_type (tag, json_type_string) ? json_object_get_string (tag) : "/dev/root";
++
++  check_krun (err, "create vsock device");
++  init = krun_init_builder_from_oci_json (KRUN_STR (kconf->oci_config), &init_err);
++  check_init (init_err, "parse OCI config");
++  free (kconf->oci_config);
++  kconf->oci_config = NULL;
++  krun_init_builder_control_socket (init, CONTROL_SOCKET);
++  krun_init_builder_dhcp (init, kconf->use_passt);
++  /* The overlay borrows config until krun_vmm_run_and_exit terminates the process. */
++  config = krun_init_builder_build (init);
++  krun_init_config_apply_with_vsock (config, overlay, payload, vsock, &init_err);
++  check_init (init_err, "apply guest init");
++  krun_device_manager_add (devices, vsock);
++  root = krun_fs_device_new (KRUN_STR (name), KRUN_PATH ("/"), &err);
++  check_krun (err, "create root filesystem");
++  krun_fs_device_set_dax_window_size (root, json_object_is_type (size, json_type_int)
++                                         ? json_object_get_uint64 (size) : 512 * 1024 * 1024ULL);
++  krun_fs_device_set_overlay (root, overlay);
++  krun_device_manager_add (devices, root);
+ }
+
 -/* Only binaries in these well-known locations are considered trusted. */
 -static const char *const virgl_render_server_paths[] = {
 -  "/usr/libexec/virgl_render_server", // Fedora, Debian, Ubuntu, Alpine.
@@ -641,13 +815,26 @@
 -  NULL
 -};
 -
--static int
+ static int
 -libkrun_start_render_server (struct krun_config *kconf, libcrun_container_t *container, libcrun_error_t *err)
-+static void
-+libkrun_add_root (KrunDeviceManager devices, KrunPayload payload, struct krun_config *kconf)
- {
--  int ret;
--
+-{
++libkrun_exec (void *cookie, libcrun_container_t *container, const char *pathname arg_unused, char *const argv[] arg_unused)
++{
++  struct krun_config *kconf = cookie;
++  KrunError err = NULL;
++  KrunVmmBuilder builder;
++  KrunPayload payload;
++  KrunDeviceManager devices;
++  KrunConsoleBuilder console;
++  KrunConsoleDevice tty;
++  KrunRngDevice rng;
++  KrunBalloonDevice balloon;
++  KrunVmm vmm;
++  pthread_t thread;
++  int signals = signal_pipe (false);
+   int ret;
++  uint32_t level = KRUN_LOG_LEVEL_ERROR;
+
 -  kconf->gpu_flags = libkrun_parse_resource_configuration (kconf->config_tree, container, "krun.gpu_flags", "gpu_flags", false);
 -  if (kconf->gpu_flags > 0)
 -    {
@@ -755,48 +942,6 @@
 -    }
 -
 -  return 0;
-+  KrunError err = NULL;
-+  KrunInitError init_err = NULL;
-+  KrunInitBuilder init;
-+  KrunInitConfig config;
-+  KrunFsOverlay overlay = krun_fs_overlay_new ();
-+  KrunFsDevice root;
-+  json_object *tag = json_object_object_get (kconf->config_tree, "virtiofs_tag");
-+  json_object *size = json_object_object_get (kconf->config_tree, "virtiofs_shm_size");
-+  const char *name = json_object_is_type (tag, json_type_string) ? json_object_get_string (tag) : "/dev/root";
-+
-+  init = krun_init_builder_from_oci_json (KRUN_STR (kconf->oci_config), &init_err);
-+  check_init (init_err, "parse OCI config");
-+  free (kconf->oci_config);
-+  kconf->oci_config = NULL;
-+  krun_init_builder_dhcp (init, kconf->use_passt);
-+  /* The overlay borrows config until krun_vmm_run_and_exit terminates the process. */
-+  config = krun_init_builder_build (init);
-+  krun_init_config_apply (config, overlay, payload, &init_err);
-+  check_init (init_err, "apply guest init");
-+  root = krun_fs_device_new (KRUN_STR (name), KRUN_PATH ("/"), &err);
-+  check_krun (err, "create root filesystem");
-+  krun_fs_device_set_dax_window_size (root, json_object_is_type (size, json_type_int)
-+                                         ? json_object_get_uint64 (size) : 512 * 1024 * 1024ULL);
-+  krun_fs_device_set_overlay (root, overlay);
-+  krun_device_manager_add (devices, root);
-+}
-+
-+static int
-+libkrun_exec (void *cookie, libcrun_container_t *container, const char *pathname arg_unused, char *const argv[] arg_unused)
-+{
-+  struct krun_config *kconf = cookie;
-+  KrunError err = NULL;
-+  KrunVmmBuilder builder;
-+  KrunPayload payload;
-+  KrunDeviceManager devices;
-+  KrunConsoleBuilder console;
-+  KrunConsoleDevice tty;
-+  KrunRngDevice rng;
-+  KrunBalloonDevice balloon;
-+  KrunVmm vmm;
-+  uint32_t level = KRUN_LOG_LEVEL_ERROR;
-+
 +  if (faccessat (AT_FDCWD, "/dev/kvm", R_OK | W_OK, AT_EACCESS) < 0)
 +    error (EXIT_FAILURE, errno, "cannot access /dev/kvm as the container user");
 +  if (libcrun_get_verbosity () == LIBCRUN_VERBOSITY_DEBUG)
@@ -829,6 +974,12 @@
 +  krun_vmm_builder_devices (builder, devices);
 +  vmm = krun_vmm_builder_build (builder, &err);
 +  check_krun (err, "build VM");
++  /* crun exec has already assumed the requested uid. Allow it to connect
++   * inside this mount namespace. Only the VMM can write CONTROL_DIR. */
++  umask (0155);
++  ret = pthread_create (&thread, NULL, forward_signals, (void *) (intptr_t) signals);
++  if (ret)
++    error (EXIT_FAILURE, ret, "start krun signal forwarding");
 +  krun_vmm_run_and_exit (vmm, &err);
 +  check_krun (err, "run VM");
 +  return EXIT_FAILURE;
@@ -836,7 +987,7 @@
 
  static int
  libkrun_configure_network (void *cookie, libcrun_container_t *container, libcrun_error_t *err)
-@@ -807,14 +475,11 @@
+@@ -807,14 +638,11 @@
    passt_argv[argv_idx++] = (char *) "passt";
    passt_argv[argv_idx++] = (char *) "-t";
    passt_argv[argv_idx++] = (char *) "all";
@@ -854,7 +1005,7 @@
    /* Set --no-map-gw. If the gateway for the network is also the DNS server
     * we won't be able to query the DNS server without --no-map-gw.
     * See discussion in https://github.com/containers/crun/pull/2099
-@@ -896,14 +561,11 @@
+@@ -896,14 +724,11 @@
  {
    int ret, rootfsfd;
    struct krun_config *kconf = (struct krun_config *) cookie;
@@ -869,7 +1020,7 @@
 
    if (rootfs == NULL)
      rootfsfd = AT_FDCWD;
-@@ -917,11 +579,13 @@
+@@ -917,11 +742,13 @@
    if (phase == HANDLER_CONFIGURE_BEFORE_USERNS)
      {
        cleanup_free char *origin_config_path = NULL;
@@ -886,17 +1037,15 @@
        ret = libcrun_get_state_directory (&state_dir, context->state_root, context->id, err);
        if (UNLIKELY (ret < 0))
          return ret;
-@@ -929,34 +593,14 @@
+@@ -929,34 +756,14 @@
        ret = append_paths (&origin_config_path, err, state_dir, "config.json", NULL);
        if (UNLIKELY (ret < 0))
          return ret;
 
 -      ret = read_all_file (origin_config_path, &config, &config_size, err);
-+      /* libkrun 2 supplies the OCI settings via the in-memory init overlay. */
-+      ret = read_all_file (origin_config_path, &kconf->oci_config, NULL, err);
-       if (UNLIKELY (ret < 0))
-         return ret;
-
+-      if (UNLIKELY (ret < 0))
+-        return ret;
+-
 -      /* CVE-2025-24965: the content below rootfs cannot be trusted because it is controlled by the user.  We
 -         must ensure the file is opened below the rootfs directory.  Whatever the image ships at that name
 -         could also be a device node or a FIFO, so never open it: unlink it and create a new regular file.  */
@@ -909,9 +1058,11 @@
 -        return fd;
 -
 -      ret = safe_write (fd, KRUN_CONFIG_FILE, config, config_size, err);
--      if (UNLIKELY (ret < 0))
--        return ret;
--
++      /* libkrun 2 supplies the OCI settings via the in-memory init overlay. */
++      ret = read_all_file (origin_config_path, &kconf->oci_config, NULL, err);
+       if (UNLIKELY (ret < 0))
+         return ret;
+
 -      ret = libkrun_read_vm_config (kconf, rootfsfd, rootfs, err);
 -      if (UNLIKELY (ret < 0))
 -        return ret;
@@ -924,7 +1075,7 @@
 
    if (phase != HANDLER_CONFIGURE_AFTER_MOUNTS)
      return 0;
-@@ -968,14 +612,8 @@
+@@ -968,14 +775,8 @@
    /* Do nothing if /dev/kvm is already present in spec */
    if (spec_has_device (def, "/dev/kvm"))
      return 0;
@@ -939,7 +1090,7 @@
    if (UNLIKELY (devfd < 0))
      return devfd;
 
-@@ -990,136 +628,40 @@
+@@ -990,136 +791,40 @@
        if (UNLIKELY (ret < 0))
          return ret;
      }
@@ -1012,8 +1163,7 @@
 -     we need to call "krun_create_ctx" before switching namespaces
 -     or it won't be able to find the library bundling the kernel. */
 -  if (kconf->handle)
-+  if (failure)
-     {
+-    {
 -      ret = libkrun_create_context (kconf->handle, err);
 -      if (UNLIKELY (ret < 0))
 -        goto error;
@@ -1028,7 +1178,8 @@
 -      kconf->ctx_id_sev = ret;
 -    }
 -  if (kconf->handle_awsnitro)
--    {
++  if (failure)
+     {
 -      ret = libkrun_create_context (kconf->handle_awsnitro, err);
 -      if (UNLIKELY (ret < 0))
 -        goto error;
@@ -1091,7 +1242,7 @@
      }
    return 0;
  }
-@@ -1159,37 +701,27 @@
+@@ -1159,65 +864,41 @@
    return 0;
  }
 
@@ -1112,20 +1263,23 @@
 +  size_t old_len;
    int ret;
 
-   /* Always allow the /dev/kvm device.  */
-
-   ret = stat_optional_device ("/dev/kvm", &st_kvm, &has_kvm, err);
+-  /* Always allow the /dev/kvm device.  */
+-
+-  ret = stat_optional_device ("/dev/kvm", &st_kvm, &has_kvm, err);
++  ret = libkrun_add_control_mount (def, err);
    if (UNLIKELY (ret < 0))
      return ret;
 
 -  ret = stat_optional_device ("/dev/sev", &st_sev, &has_sev, err);
 -  if (UNLIKELY (ret < 0))
 -    return ret;
--
++  /* Always allow the /dev/kvm device.  */
+
 -  ret = stat_optional_device ("/dev/nitro_enclaves", &st_awsnitro, &has_awsnitro, err);
--  if (UNLIKELY (ret < 0))
--    return ret;
--
++  ret = stat_optional_device ("/dev/kvm", &st_kvm, &has_kvm, err);
+   if (UNLIKELY (ret < 0))
+     return ret;
+
    kconf->has_kvm = has_kvm;
 -  kconf->has_awsnitro = has_awsnitro;
 -
@@ -1133,9 +1287,10 @@
 +  if (! has_kvm)
      return 0;
 
-   /* spec says these are optional, ensure they exist so we can add our devices */
-   if (def->linux == NULL)
-@@ -1198,26 +730,12 @@
+-  /* spec says these are optional, ensure they exist so we can add our devices */
+-  if (def->linux == NULL)
+-    def->linux = xmalloc0 (sizeof (runtime_spec_schema_config_linux));
+-
    if (def->linux->resources == NULL)
      def->linux->resources = xmalloc0 (sizeof (runtime_spec_schema_config_linux_resources));
 
@@ -1166,7 +1321,7 @@
    return 0;
  }
 
-@@ -1225,36 +743,18 @@
+@@ -1225,36 +906,18 @@
  libkrun_close_fds (void *cookie, libcrun_container_t *container, int preserve_fds, libcrun_error_t *err)
  {
    struct krun_config *kconf = (struct krun_config *) cookie;
@@ -1204,3 +1359,13 @@
          }
 
        first_fd_to_close = high_fd + 1;
+@@ -1270,8 +933,9 @@
+   .supports_open_tree_namespace = false,
+   .load = libkrun_load,
+   .unload = libkrun_unload,
+   .run_func = libkrun_exec,
++  .exec_func = libkrun_exec_process,
+   .configure_container = libkrun_configure_container,
+   .modify_oci_configuration = libkrun_modify_oci_configuration,
+   .close_fds = libkrun_close_fds,
+ };

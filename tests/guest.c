@@ -19,15 +19,22 @@ int main(void)
         return 1;
     }
 
+    KrunVsockDevice vsock = krun_vsock_device_new(3, KRUN_TSI_FLAGS_HIJACK_INET, &err);
+    if (err) {
+        fputs("libkrun could not create the control channel\n", stderr);
+        return 1;
+    }
+    krun_init_builder_control_socket(init, KRUN_PATH("/dev/.krun/control.sock"));
     KrunInitConfig config = krun_init_builder_build(init);
     KrunFsOverlay overlay = krun_fs_overlay_new();
-    krun_init_config_apply(config, overlay, payload, &init_err);
+    krun_init_config_apply_with_vsock(config, overlay, payload, vsock, &init_err);
     if (init_err) {
         fputs("krun-init could not apply the guest filesystem overlay\n", stderr);
         return 1;
     }
 
     krun_fs_overlay_destroy(overlay);
+    krun_vsock_device_destroy(vsock);
     krun_payload_destroy(payload);
     krun_init_config_destroy(config);
     return 0;
